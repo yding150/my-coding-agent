@@ -55,7 +55,7 @@ Copy-Item .env.example .env
   - [x] **M6.1**：离线 JSONL 邮箱与团队审批协议（`teams/bus.py`, `teams/protocol.py`）
   - [x] **M6.2**：常驻队友线程、团队工具与主循环收件箱唤醒（`teams/runtime.py`, `teams/tools.py`, `runtime.py`）
 - **M7：MCP 外部插件体系**
-  - [ ] **M7.1**：MCP 客户端与内置模拟插件服务（`mcp/client.py`, `mcp/servers.py`）
+  - [x] **M7.1**：MCP 客户端与内置模拟插件服务（`mcp/client.py`, `mcp/servers.py`）
   - [ ] **M7.2**：MCP 动态工具池装配与分级安全审批（`mcp/manager.py`, `mcp/tools.py`, `runtime.py`）
 - **M8：确定性工作流编排运行时**
   - [ ] **M8.1**：工作流原语、Schema 校验与断点日志（`workflow/primitives.py`）
