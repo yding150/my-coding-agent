@@ -1,5 +1,5 @@
 """
-__main__.py - `coding_agent.workflow` 编排原语、Schema 自愈与断点续跑离线演示入口
+__main__.py - `coding_agent.workflow` 编排原语、Schema 自愈、`review-changes` 流水线与断点续跑演示入口
 
 用法：
     uv run python -m coding_agent.workflow
@@ -8,20 +8,25 @@ __main__.py - `coding_agent.workflow` 编排原语、Schema 自愈与断点续�
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from coding_agent.config import build_agent_paths, configure_utf8_console
+from coding_agent.tools import ToolManager
 from coding_agent.workflow import (
     ExecutionState,
     LocalWorkflowTask,
+    MockAgentRunner,
     SimpleJsonSchema,
     WorkflowInputError,
     WorkflowJournal,
+    WorkflowRegistry,
     _stable_hash,
     create_run_id,
+    register_workflow_tools,
     workflow_run_lock,
 )
 
@@ -68,7 +73,7 @@ class _StubRegistry:
 
 
 def main() -> int:
-    """运行 Schema 校验、6 大原语流水线、Schema 一次自愈与 Journal 断点续跑演示。"""
+    """运行 M8.1 底层原语演示与 M8.2 `review-changes` 离线执行及断点续跑回放。"""
     configure_utf8_console()
 
     print("=" * 70)
@@ -157,7 +162,6 @@ def main() -> int:
         )
         assert resume_runner.calls == 0 and resume_out["usage"]["agents"] == 0
 
-        # 额外展示超过 1 层嵌套保护
         try:
             journal_chk = WorkflowJournal(run_id=run_id, resume=True, store_dir=wf_store)
             deep_ctx = ExecutionState(
@@ -173,6 +177,44 @@ def main() -> int:
             print(f"[嵌套深度护栏] 成功拦截第 2 层嵌套: {exc}")
         finally:
             journal_chk.close()
+
+        print("\n" + "=" * 70)
+        print("演示第四部分：M8.2 WorkflowRegistry + ToolManager 离线 review-changes 与续跑回放")
+        print("=" * 70)
+        tool_mgr = ToolManager()
+        registry = WorkflowRegistry()
+        mock_runner = MockAgentRunner()
+        register_workflow_tools(
+            tool_mgr=tool_mgr,
+            registry=registry,
+            runner=mock_runner,
+            store_dir=wf_store,
+        )
+        print(tool_mgr.execute("list_workflows", {}))
+
+        sample_diff = (
+            "def login(user, pwd):\n"
+            "    sql = f'SELECT * FROM users WHERE name={user}'\n"
+            "    return db.execute(sql)\n"
+        )
+        first_json = json.loads(
+            tool_mgr.execute("Workflow", {"name": "review-changes", "args": {"changes": sample_diff}})
+        )
+        wf_run_id = first_json["run_id"]
+        print(
+            f"[M8.2 review-changes 首次] run_id={wf_run_id}, status={first_json['status']}, "
+            f"agents={first_json['usage']['agents']}, confirmed={first_json['result']['total_confirmed']}"
+        )
+
+        replay_json = json.loads(
+            tool_mgr.execute("Workflow", {"name": "review-changes", "resume_from_run_id": wf_run_id})
+        )
+        print(
+            f"[M8.2 review-changes 续跑] run_id={replay_json['run_id']}, "
+            f"resume_agents={replay_json['usage']['agents']}, resume_tokens={replay_json['usage']['tokens']}, "
+            f"confirmed={replay_json['result']['total_confirmed']}"
+        )
+        assert replay_json["usage"]["agents"] == 0 and replay_json["usage"]["tokens"] == 0
 
     return 0
 

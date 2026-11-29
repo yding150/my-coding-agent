@@ -1,13 +1,13 @@
 """
-runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M7.2 全套底层、团队与 MCP 插件运行时）
+runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M8.2 全套底层、团队、MCP 与工作流运行时）
 
 架构角色：
     连接“大模型大脑 (`coding_agent.llm`)”、“本地工具手脚 (`coding_agent.tools`)”、
     “生命周期切面门禁 (`coding_agent.hooks`)”、“按需专业技能 (`coding_agent.skills`)”、
     “双轨计划系统 (`coding_agent.tasks`: 会话 Todo + 持久 DAG 任务图)”、“四步上下文压缩 (`coding_agent.context`)”、
     “跨会话持久记忆 (`coding_agent.memory`)”、“双轨代理 (`coding_agent.subagent` + `coding_agent.teams`)”、
-    “异步后台任务 (`coding_agent.background`)”、“Cron 定时调度及并发唤醒 (`coding_agent.cron`)”
-    与“MCP 外部插件与零信任动态工具池 (`coding_agent.mcp`)”的核心驱动引擎。
+    “异步后台任务 (`coding_agent.background`)”、“Cron 定时调度及并发唤醒 (`coding_agent.cron`)”、
+    “MCP 外部插件与零信任动态工具池 (`coding_agent.mcp`)”以及“确定性工作流编排 (`coding_agent.workflow`)”的核心驱动引擎。
 
 解决的核心痛点：
     1. 将大模型纯文本对话升级为“思考 -> 切面审批/执行工具 -> 观察真实输出 -> 总结回复”的多轮闭环；
@@ -20,12 +20,13 @@ runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M7.2 �
     8. 通过 `CronSchedulerManager`、`agent_lock` 互斥锁与 `cron_scheduler_loop`/`queue_processor_loop` 实现定时唤醒与防竞态；
     9. 通过 `MessageBus` + `TeamProtocols` + `TeamManager` 启动常驻队友并在 `queue_processor_loop` 中消费 Lead 收件箱自动唤醒；
     10. 通过 `MCPManager.assemble_tool_pool()` 每轮动态拼接 `mcp__*` 工具并实施零信任分级人工审批；
-    11. 严格遵守 OpenAI `assistant(tool_calls)` 与 `tool(tool_call_id)` 的消息配对协议，并受 `MAX_AGENT_TURNS` 保护。
+    11. 通过 `WorkflowRegistry` + `WorkflowTool` 暴露确定性并发工作流流水线并支持 `.agent/workflows/` 断点续跑；
+    12. 严格遵守 OpenAI `assistant(tool_calls)` 与 `tool(tool_call_id)` 的消息配对协议，并受 `MAX_AGENT_TURNS` 保护。
 
 暴露的核心接口：
-    - `build_system_prompt`: 生成绑定工作区、轻量技能目录、双轨计划/代理规范、MCP 外部插件规范、后台/定时指引及召回记忆的系统提示词
-    - `create_shared_tools` / `create_default_*` (`subagent_runner`, `task_store`, `bg_manager`, `cron_manager`, `bus`, `protocols`, `team_manager`, `mcp_manager`, `tools`, `hooks`, `compactor`, `memory_manager`)
-    - `shared_tools` / `parent_tools` / `default_tools` / `BG_MANAGER` / `CRON_MANAGER` / `BUS` / `PROTOCOLS` / `TEAM_MGR` / `MCP_MGR`
+    - `build_system_prompt`: 生成绑定工作区、轻量技能目录、双轨计划/代理规范、工作流/MCP 规范、后台/定时指引及召回记忆的系统提示词
+    - `create_shared_tools` / `create_default_*` (`subagent_runner`, `task_store`, `bg_manager`, `cron_manager`, `bus`, `protocols`, `team_manager`, `mcp_manager`, `workflow_registry`, `workflow_runner`, `tools`, `hooks`, `compactor`, `memory_manager`)
+    - `shared_tools` / `parent_tools` / `default_tools` / `BG_MANAGER` / `CRON_MANAGER` / `BUS` / `PROTOCOLS` / `TEAM_MGR` / `MCP_MGR` / `WORKFLOW_REGISTRY` / `WORKFLOW_RUNNER` / `WF_TOOL_ADAPTER`
     - `agent_lock` / `RUNTIME_STOP` / `runtime_threads` / `format_team_events` / `cron_scheduler_loop` / `queue_processor_loop` / `start_runtime_threads` / `stop_runtime_threads`
     - `execute_tool`: 经由 `PreToolUse` / `PostToolUse` 切面与 MCP 零信任审批包装的安全工具执行函数
     - `run_agent_turn`: 执行单次用户输入、定时唤醒或团队事件驱动的多轮闭环
@@ -52,6 +53,7 @@ from coding_agent.config import (
     TOOL_RESULTS_DIR,
     TRANSCRIPT_DIR,
     WORKDIR,
+    WORKFLOW_RUNTIME_DIR,
     build_agent_paths,
     configure_utf8_console,
     prompt_console_input,
@@ -73,6 +75,12 @@ from coding_agent.tasks import (
 )
 from coding_agent.teams import MessageBus, TeamManager, TeamProtocols, register_team_tools
 from coding_agent.tools import ToolManager, register_core_tools
+from coding_agent.workflow import (
+    WorkflowAgentRunner,
+    WorkflowRegistry,
+    WorkflowTool,
+    register_workflow_tools,
+)
 
 configure_utf8_console()
 
@@ -100,6 +108,10 @@ default_team_manager: TeamManager = TeamManager(
 TEAM_MGR: TeamManager = default_team_manager
 default_mcp_manager: MCPManager = MCPManager()
 MCP_MGR: MCPManager = default_mcp_manager
+default_workflow_registry: WorkflowRegistry = WorkflowRegistry()
+WORKFLOW_REGISTRY: WorkflowRegistry = default_workflow_registry
+default_workflow_runner: WorkflowAgentRunner = WorkflowAgentRunner()
+WORKFLOW_RUNNER: WorkflowAgentRunner = default_workflow_runner
 default_compactor: ContextCompactor = ContextCompactor(TRANSCRIPT_DIR, TOOL_RESULTS_DIR)
 default_memory_mgr: MemoryManager = MemoryManager(MEMORY_DIR, workdir=WORKDIR)
 # Why: 前台用户输入、后台 Cron 消费者与 Lead 团队事件线程共享 session_messages，
@@ -110,7 +122,7 @@ runtime_threads: List[threading.Thread] = []
 session_messages: List[Dict[str, Any]] = []
 rounds_since_planning: int = 0
 PLANNING_GUARD_THRESHOLD: int = 5
-# 规划与任务分解类工具（调用 Todo、持久 DAG 任务图、Subagent 或启动团队队友均视为主动推进计划，清零守卫计数）
+# 规划与任务分解类工具（调用 Todo、持久 DAG 任务图、Subagent、团队队友或确定性工作流均视为主动推进计划）
 PLANNING_TOOLS: tuple[str, ...] = (
     "todo_write",
     "task",
@@ -119,6 +131,7 @@ PLANNING_TOOLS: tuple[str, ...] = (
     "claim_task",
     "complete_task",
     "spawn_teammate",
+    "Workflow",
 )
 
 
@@ -150,11 +163,17 @@ def build_system_prompt(
         connected_names = ", ".join(active_mcp.clients.keys())
         mcp_lines.append(f"【当前已连接激活的 MCP 服务】：[{connected_names}]")
     mcp_section = "\n".join(mcp_lines)
+    workflow_section = (
+        "【工作流编排运行时规范 (Workflow Runtime Rules)】：\n"
+        "“模型决定单步，脚本决定编排”——当面对标准化、多阶段、高并发审查或可复现流水线任务时，优先使用 `Workflow` 与 `list_workflows` 工具！\n"
+        "1. 脚本化流水线：无需在主循环逐轮协调，调用 `Workflow(name='review-changes', args={'changes': ...})` 即可在受信任编排运行时内并发执行多维审查与对抗核验；\n"
+        "2. 确定性断点续跑：所有步骤日志持久化于 `.agent/workflows/`，传入历史 `resume_from_run_id` 可直接命中缓存回放，免去重复开销。"
+    )
 
     sections = [
         (
             f"你是一个位于工作区 {base} 的务实 Coding Agent（编程助手）。\n"
-            f"你可以使用内置工具读写文件、搜索目录、执行命令行指令、维护双轨计划（会话待办与持久 DAG 任务图）、压缩长上下文、按需加载专业技能，并通过 `task` 委派一次性隔离子代理或连接 MCP 外部插件来解决用户的工程问题。\n\n"
+            f"你可以使用内置工具读写文件、搜索目录、执行命令行指令、维护双轨计划（会话待办与持久 DAG 任务图）、压缩长上下文、按需加载专业技能，并通过 `task` 委派一次性隔离子代理、连接 MCP 外部插件或调用 `Workflow` 确定性编排流水线来解决用户的工程问题。\n\n"
             f"【可用专业技能目录（轻量元数据）】：\n"
             f"{active_loader.catalog()}\n\n"
             f"【双轨计划分工规范 (Two-Tier Planning Rules)】：\n"
@@ -166,6 +185,7 @@ def build_system_prompt(
             f"面对跨模块长期并行工程，应先向用户简述分工方案并等待用户批准后再调用 `spawn_teammate`；收到队友的 `plan_approval_request` 时须调用 `approve_plan` 放行或驳回；"
             f"严禁在主循环使用 `Start-Sleep` 忙等，也严禁用 `read_file` 或 Shell 直接读取 `.agent/mailboxes/`（请使用 `read_inbox` 或等待系统在轮次间自动注入收件箱）；"
             f"若已在当前轮次内完成审批、核验与关机，请仅输出一次最终总结；当因 `[Team events 团队动态事件]` 被后台唤醒且仅包含 `shutdown_response`（关机下线）或 `idle_notification`（状态就绪）、无新增业务结果时，只需一句话简短确认状态即可，不要重复输出已汇报过的完整任务总结。\n\n"
+            f"{workflow_section}\n\n"
             f"{mcp_section}\n\n"
             f"【基本工作准则】：\n"
             f"1. 行动优先：查看文件、列目录、修改代码或验证结果时，直接调用工具获取真实信息，不要凭空猜测；\n"
@@ -308,6 +328,18 @@ def create_default_mcp_manager(
     return MCPManager(host_policy=host_policy, mock_factories=mock_factories)
 
 
+def create_default_workflow_registry() -> WorkflowRegistry:
+    """创建默认受信任工作流脚本注册表（内置 `review-changes` 流水线）。"""
+    return WorkflowRegistry()
+
+
+def create_default_workflow_runner(
+    llm_caller: Optional[Callable[..., Any]] = None,
+) -> WorkflowAgentRunner:
+    """创建默认工作流子任务执行器（基于 `call_llm` 或传入自定义调用器）。"""
+    return WorkflowAgentRunner(llm_caller=llm_caller)
+
+
 def create_default_subagent_runner(
     tool_mgr: Optional[ToolManager] = None,
     workdir: Optional[Path] = None,
@@ -338,6 +370,9 @@ def create_default_tools(
     subagent_runner: Optional[SubagentRunner] = None,
     shared_tool_mgr: Optional[ToolManager] = None,
     mcp_mgr: Optional[MCPManager] = None,
+    workflow_registry: Optional[WorkflowRegistry] = None,
+    workflow_runner: Optional[Any] = None,
+    workflow_store_dir: Optional[Path] = None,
 ) -> ToolManager:
     """
     创建并装配父级主循环工具集 `parent_tools`。
@@ -348,6 +383,7 @@ def create_default_tools(
         - 定时调度：`schedule_cron`, `list_crons`, `cancel_cron`；
         - 团队协同：`spawn_teammate`, `send_message`, `request_plan`, `approve_plan`, `request_shutdown`, `list_teammates`, `read_inbox`；
         - MCP 外部插件：`connect_mcp`, `list_mcp_servers`, `disconnect_mcp`；
+        - 确定性工作流：`Workflow`, `list_workflows`；
         - 代理与控制：`compact`, `task`。
     """
     target_workdir = workdir or WORKDIR
@@ -360,8 +396,8 @@ def create_default_tools(
             todo_mgr=todo_mgr,
         )
     )
-    # Why: 从纯净 shared_tools 克隆出新容器再挂载父级工具（DAG + 后台 + Cron + 团队 + MCP + compact + task），
-    # 既确保传入的 shared_tool_mgr 不被原地污染，也防止同步子代理误派生常驻队友、注册定时任务或连接外部 MCP。
+    # Why: 从纯净 shared_tools 克隆出新容器再挂载父级工具（DAG + 后台 + Cron + 团队 + MCP + Workflow + compact + task），
+    # 既确保传入的 shared_tool_mgr 不被原地污染，也防止同步子代理误派生常驻队友、注册定时任务或触发工作流。
     manager = base_shared.clone()
 
     active_task_store = (
@@ -415,6 +451,29 @@ def create_default_tools(
     active_mcp_mgr = mcp_mgr if mcp_mgr is not None else create_default_mcp_manager()
     register_mcp_tools(manager, active_mcp_mgr)
 
+    active_wf_registry = (
+        workflow_registry
+        if workflow_registry is not None
+        else create_default_workflow_registry()
+    )
+    active_wf_runner = (
+        workflow_runner
+        if workflow_runner is not None
+        else create_default_workflow_runner()
+    )
+    active_wf_dir = (
+        Path(workflow_store_dir)
+        if workflow_store_dir is not None
+        else build_agent_paths(target_workdir).workflow_runtime_dir
+    )
+    wf_tool = register_workflow_tools(
+        tool_mgr=manager,
+        registry=active_wf_registry,
+        runner=active_wf_runner,
+        store_dir=active_wf_dir,
+    )
+    setattr(manager, "_workflow_tool", wf_tool)
+
     @manager.register(
         name="compact",
         description="主动触发上下文压缩归档。将过往对话转存至 .agent/transcripts/ 转录文件，并裁剪冗余历史。",
@@ -423,7 +482,7 @@ def create_default_tools(
     def run_compact() -> str:
         return "已收到压缩请求。当前轮次工具执行完毕后，系统将立即触发上下文历史归档与裁剪！"
 
-    # Why: 若外部未传入 subagent_runner，则基于未混入父级控制与后台/团队/MCP 工具的 base_shared 构造，
+    # Why: 若外部未传入 subagent_runner，则基于未混入父级控制与后台/团队/MCP/Workflow 工具的 base_shared 构造，
     # 保证默认派发的子代理工作在目标 workdir 且严格隔离父级权限。
     active_runner = (
         subagent_runner
@@ -462,7 +521,12 @@ parent_tools: ToolManager = create_default_tools(
     subagent_runner=default_subagent_runner,
     shared_tool_mgr=shared_tools,
     mcp_mgr=default_mcp_manager,
+    workflow_registry=default_workflow_registry,
+    workflow_runner=default_workflow_runner,
+    workflow_store_dir=WORKFLOW_RUNTIME_DIR,
 )
+default_workflow_tool: WorkflowTool = getattr(parent_tools, "_workflow_tool")
+WF_TOOL_ADAPTER: WorkflowTool = default_workflow_tool
 # 向后兼容别名：既有模块与单测仍可通过 default_tools 访问主循环全量工具集
 default_tools: ToolManager = parent_tools
 default_hooks: HookManager = create_default_hooks()
