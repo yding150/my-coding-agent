@@ -25,7 +25,7 @@ dev = [
 ]
 
 [project.scripts]
-# CLI 主入口（将于 M1 起步、M9 完整收敛）
+# CLI 主入口（已完成 M1~M9 全功能运行时收敛）
 coding-agent = "coding_agent.cli:main"
 cagent = "coding_agent.cli:main"
 
@@ -33,8 +33,8 @@ cagent = "coding_agent.cli:main"
 packages = ["src/coding_agent"]
 
 [tool.pytest.ini_options]
-# 仅将 src 纳入测试导入路径，与 _legacy_ref 彻底解耦
+# 仅将 src 纳入测试导入路径，与历史源码彻底解耦
 pythonpath = ["src"]
 # 按模块在 tests/ 下放置并收集单元测试
 testpaths = ["tests"]
-norecursedirs = ["_legacy_ref", ".venv", ".agent", ".idea", "docs", "skills"]
+norecursedirs = [".venv", ".agent", ".idea", "docs", "skills"]

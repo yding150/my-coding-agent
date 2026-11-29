@@ -63,7 +63,7 @@ Copy-Item .env.example .env
 - **M9：目标自驱动闭环 + 主入口收敛 + 清理收尾**
   - [x] **M9.1**：Goal 模型、防注入评估器、控制器与只读工具（`goal/`）
   - [x] **M9.2**：Stop Hook 闭环与 CLI 主入口收敛（`runtime.py`, `cli.py`）
-  - [ ] **M9.3**：全量回归验收与清理 `_legacy_ref/`
+  - [x] **M9.3**：全量回归验收与清理 `_legacy_ref/`
 
 ### Phase 2：工业级增强优化（P1 ~ P6，M9 完成后启动）
 - [ ] **P1**：核心编码工具升级（`grep_search`、分段 `read_file`、严格唯一 `edit_file`、跨平台带退出码 `run_shell`）
