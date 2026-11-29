@@ -61,7 +61,7 @@ Copy-Item .env.example .env
   - [x] **M8.1**：工作流原语、Schema 校验与断点日志（`workflow/primitives.py`）
   - [x] **M8.2**：工作流注册表、执行器与主循环挂载（`workflow/registry.py`, `workflow/runner.py`, `workflow/tools.py`, `runtime.py`）
 - **M9：目标自驱动闭环 + 主入口收敛 + 清理收尾**
-  - [ ] **M9.1**：Goal 模型、防注入评估器、控制器与只读工具（`goal/`）
+  - [x] **M9.1**：Goal 模型、防注入评估器、控制器与只读工具（`goal/`）
   - [ ] **M9.2**：Stop Hook 闭环与 CLI 主入口收敛（`runtime.py`, `cli.py`）
   - [ ] **M9.3**：全量回归验收与清理 `_legacy_ref/`
 
