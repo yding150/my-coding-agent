@@ -1,12 +1,13 @@
 """
-runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M6.2 全套底层与多 Agent 团队运行时）
+runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M7.2 全套底层、团队与 MCP 插件运行时）
 
 架构角色：
     连接“大模型大脑 (`coding_agent.llm`)”、“本地工具手脚 (`coding_agent.tools`)”、
     “生命周期切面门禁 (`coding_agent.hooks`)”、“按需专业技能 (`coding_agent.skills`)”、
     “双轨计划系统 (`coding_agent.tasks`: 会话 Todo + 持久 DAG 任务图)”、“四步上下文压缩 (`coding_agent.context`)”、
     “跨会话持久记忆 (`coding_agent.memory`)”、“双轨代理 (`coding_agent.subagent` + `coding_agent.teams`)”、
-    “异步后台任务 (`coding_agent.background`)”与“Cron 定时调度及并发唤醒 (`coding_agent.cron`)”的核心驱动引擎。
+    “异步后台任务 (`coding_agent.background`)”、“Cron 定时调度及并发唤醒 (`coding_agent.cron`)”
+    与“MCP 外部插件与零信任动态工具池 (`coding_agent.mcp`)”的核心驱动引擎。
 
 解决的核心痛点：
     1. 将大模型纯文本对话升级为“思考 -> 切面审批/执行工具 -> 观察真实输出 -> 总结回复”的多轮闭环；
@@ -18,20 +19,22 @@ runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M6.2 �
     7. 通过 `BackgroundTaskManager` 将耗时命令非阻塞派发到后台线程执行，并在后续推理轮次前合法注入 `<task_notification>`；
     8. 通过 `CronSchedulerManager`、`agent_lock` 互斥锁与 `cron_scheduler_loop`/`queue_processor_loop` 实现定时唤醒与防竞态；
     9. 通过 `MessageBus` + `TeamProtocols` + `TeamManager` 启动常驻队友并在 `queue_processor_loop` 中消费 Lead 收件箱自动唤醒；
-    10. 严格遵守 OpenAI `assistant(tool_calls)` 与 `tool(tool_call_id)` 的消息配对协议，并受 `MAX_AGENT_TURNS` 保护。
+    10. 通过 `MCPManager.assemble_tool_pool()` 每轮动态拼接 `mcp__*` 工具并实施零信任分级人工审批；
+    11. 严格遵守 OpenAI `assistant(tool_calls)` 与 `tool(tool_call_id)` 的消息配对协议，并受 `MAX_AGENT_TURNS` 保护。
 
 暴露的核心接口：
-    - `build_system_prompt`: 生成绑定工作区、轻量技能目录、双轨计划/代理规范、后台与定时调度指引及召回记忆的系统提示词
-    - `create_shared_tools` / `create_default_*` (`subagent_runner`, `task_store`, `bg_manager`, `cron_manager`, `bus`, `protocols`, `team_manager`, `tools`, `hooks`, `compactor`, `memory_manager`)
-    - `shared_tools` / `parent_tools` / `default_tools` / `BG_MANAGER` / `CRON_MANAGER` / `BUS` / `PROTOCOLS` / `TEAM_MGR`
+    - `build_system_prompt`: 生成绑定工作区、轻量技能目录、双轨计划/代理规范、MCP 外部插件规范、后台/定时指引及召回记忆的系统提示词
+    - `create_shared_tools` / `create_default_*` (`subagent_runner`, `task_store`, `bg_manager`, `cron_manager`, `bus`, `protocols`, `team_manager`, `mcp_manager`, `tools`, `hooks`, `compactor`, `memory_manager`)
+    - `shared_tools` / `parent_tools` / `default_tools` / `BG_MANAGER` / `CRON_MANAGER` / `BUS` / `PROTOCOLS` / `TEAM_MGR` / `MCP_MGR`
     - `agent_lock` / `RUNTIME_STOP` / `runtime_threads` / `format_team_events` / `cron_scheduler_loop` / `queue_processor_loop` / `start_runtime_threads` / `stop_runtime_threads`
-    - `execute_tool`: 经由 `PreToolUse` / `PostToolUse` 切面包装的安全工具执行函数
+    - `execute_tool`: 经由 `PreToolUse` / `PostToolUse` 切面与 MCP 零信任审批包装的安全工具执行函数
     - `run_agent_turn`: 执行单次用户输入、定时唤醒或团队事件驱动的多轮闭环
     - `create_session_messages` / `session_messages` / `default_*`
 """
 
 from __future__ import annotations
 
+import json
 import threading
 from contextlib import ExitStack
 from datetime import datetime
@@ -51,12 +54,14 @@ from coding_agent.config import (
     WORKDIR,
     build_agent_paths,
     configure_utf8_console,
+    prompt_console_input,
 )
 from coding_agent.context import ContextCompactor
 from coding_agent.cron import CronSchedulerManager, register_cron_tools
 from coding_agent.hooks import HookEvent, HookManager, register_default_hooks
 from coding_agent.hooks.builtins import turn_tool_summary_scope
 from coding_agent.llm import assistant_message_to_dict, call_llm, parse_tool_arguments
+from coding_agent.mcp import MCPManager, register_mcp_tools
 from coding_agent.memory import MemoryManager
 from coding_agent.skills import SkillLoader, register_skill_tools
 from coding_agent.subagent import SubagentRunner, register_subagent_tools
@@ -93,6 +98,8 @@ default_team_manager: TeamManager = TeamManager(
     workdir=WORKDIR,
 )
 TEAM_MGR: TeamManager = default_team_manager
+default_mcp_manager: MCPManager = MCPManager()
+MCP_MGR: MCPManager = default_mcp_manager
 default_compactor: ContextCompactor = ContextCompactor(TRANSCRIPT_DIR, TOOL_RESULTS_DIR)
 default_memory_mgr: MemoryManager = MemoryManager(MEMORY_DIR, workdir=WORKDIR)
 # Why: 前台用户输入、后台 Cron 消费者与 Lead 团队事件线程共享 session_messages，
@@ -119,21 +126,35 @@ def build_system_prompt(
     workdir: Optional[Path] = None,
     skill_loader: Optional[SkillLoader] = None,
     relevant_memories: str = "",
+    mcp_mgr: Optional[MCPManager] = None,
 ) -> str:
     """
-    构建包含工作区约束、第一层轻量技能目录、规划规范、压缩说明与历史相关记忆的系统提示词。
+    构建包含工作区约束、第一层轻量技能目录、规划规范、MCP 外部插件规范、压缩说明与历史相关记忆的系统提示词。
 
     :param workdir: 当前绑定的沙箱工作区路径，默认使用 `WORKDIR`。
     :param skill_loader: 技能加载器实例，默认使用 `default_skill_loader`。
     :param relevant_memories: 本轮按需召回的相关跨会话记忆 JSON 字符串（空串时不追加段落）。
+    :param mcp_mgr: 可选 MCP 插件管理器，用于注入已连接活跃服务摘要；默认使用 `default_mcp_manager`。
     :return: 完整的系统提示词文本。
     """
     base = (workdir or WORKDIR).resolve()
     active_loader = skill_loader if skill_loader is not None else default_skill_loader
+    active_mcp = mcp_mgr if mcp_mgr is not None else default_mcp_manager
+
+    mcp_lines = [
+        "【MCP (Model Context Protocol) 外部插件工具调用规范】：",
+        "1. 按需连接：系统支持 `docs`（技术文档查询）与 `deploy`（服务部署运维）等外部 MCP 插件（可用 `list_mcp_servers` 查看）；",
+        "2. 自动挂载：调用 `connect_mcp(name)` 连接成功后，外部工具将在下一轮自动以命名空间前缀 `mcp__{server}__{tool}` 加入当前可用工具集；用完可用 `disconnect_mcp(name)` 卸载回收。",
+    ]
+    if active_mcp.clients:
+        connected_names = ", ".join(active_mcp.clients.keys())
+        mcp_lines.append(f"【当前已连接激活的 MCP 服务】：[{connected_names}]")
+    mcp_section = "\n".join(mcp_lines)
+
     sections = [
         (
             f"你是一个位于工作区 {base} 的务实 Coding Agent（编程助手）。\n"
-            f"你可以使用内置工具读写文件、搜索目录、执行命令行指令、维护双轨计划（会话待办与持久 DAG 任务图）、压缩长上下文、按需加载专业技能，并通过 `task` 委派一次性隔离子代理来解决用户的工程问题。\n\n"
+            f"你可以使用内置工具读写文件、搜索目录、执行命令行指令、维护双轨计划（会话待办与持久 DAG 任务图）、压缩长上下文、按需加载专业技能，并通过 `task` 委派一次性隔离子代理或连接 MCP 外部插件来解决用户的工程问题。\n\n"
             f"【可用专业技能目录（轻量元数据）】：\n"
             f"{active_loader.catalog()}\n\n"
             f"【双轨计划分工规范 (Two-Tier Planning Rules)】：\n"
@@ -145,6 +166,7 @@ def build_system_prompt(
             f"面对跨模块长期并行工程，应先向用户简述分工方案并等待用户批准后再调用 `spawn_teammate`；收到队友的 `plan_approval_request` 时须调用 `approve_plan` 放行或驳回；"
             f"严禁在主循环使用 `Start-Sleep` 忙等，也严禁用 `read_file` 或 Shell 直接读取 `.agent/mailboxes/`（请使用 `read_inbox` 或等待系统在轮次间自动注入收件箱）；"
             f"若已在当前轮次内完成审批、核验与关机，请仅输出一次最终总结；当因 `[Team events 团队动态事件]` 被后台唤醒且仅包含 `shutdown_response`（关机下线）或 `idle_notification`（状态就绪）、无新增业务结果时，只需一句话简短确认状态即可，不要重复输出已汇报过的完整任务总结。\n\n"
+            f"{mcp_section}\n\n"
             f"【基本工作准则】：\n"
             f"1. 行动优先：查看文件、列目录、修改代码或验证结果时，直接调用工具获取真实信息，不要凭空猜测；\n"
             f"2. 规划防漂移：面对多步骤复杂任务，按上述双轨分工选择 `todo_write` 或持久 DAG 任务图管理进度，保持焦点不偏离目标；\n"
@@ -278,6 +300,14 @@ def create_default_team_manager(
     )
 
 
+def create_default_mcp_manager(
+    host_policy: Optional[Dict[tuple[str, str], str]] = None,
+    mock_factories: Optional[Dict[str, Callable[[], Any]]] = None,
+) -> MCPManager:
+    """创建默认 MCP 插件与动态工具池管理器实例。"""
+    return MCPManager(host_policy=host_policy, mock_factories=mock_factories)
+
+
 def create_default_subagent_runner(
     tool_mgr: Optional[ToolManager] = None,
     workdir: Optional[Path] = None,
@@ -307,6 +337,7 @@ def create_default_tools(
     protocols: Optional[TeamProtocols] = None,
     subagent_runner: Optional[SubagentRunner] = None,
     shared_tool_mgr: Optional[ToolManager] = None,
+    mcp_mgr: Optional[MCPManager] = None,
 ) -> ToolManager:
     """
     创建并装配父级主循环工具集 `parent_tools`。
@@ -316,6 +347,7 @@ def create_default_tools(
         - 异步后台：升级支持 `run_in_background` 的 `run_shell`，并挂载 `check_bg_task`, `kill_bg_task`, `list_bg_tasks`；
         - 定时调度：`schedule_cron`, `list_crons`, `cancel_cron`；
         - 团队协同：`spawn_teammate`, `send_message`, `request_plan`, `approve_plan`, `request_shutdown`, `list_teammates`, `read_inbox`；
+        - MCP 外部插件：`connect_mcp`, `list_mcp_servers`, `disconnect_mcp`；
         - 代理与控制：`compact`, `task`。
     """
     target_workdir = workdir or WORKDIR
@@ -328,8 +360,8 @@ def create_default_tools(
             todo_mgr=todo_mgr,
         )
     )
-    # Why: 从纯净 shared_tools 克隆出新容器再挂载父级工具（DAG + 后台 + Cron + 团队 + compact + task），
-    # 既确保传入的 shared_tool_mgr 不被原地污染，也防止同步子代理误派生常驻队友或注册定时任务。
+    # Why: 从纯净 shared_tools 克隆出新容器再挂载父级工具（DAG + 后台 + Cron + 团队 + MCP + compact + task），
+    # 既确保传入的 shared_tool_mgr 不被原地污染，也防止同步子代理误派生常驻队友、注册定时任务或连接外部 MCP。
     manager = base_shared.clone()
 
     active_task_store = (
@@ -380,6 +412,9 @@ def create_default_tools(
     # Why: 在工具集上保留所属消息总线引用，使前台主循环也能按工作区消费 Lead 未读信箱避免重复唤醒。
     setattr(manager, "_bus", active_bus)
 
+    active_mcp_mgr = mcp_mgr if mcp_mgr is not None else create_default_mcp_manager()
+    register_mcp_tools(manager, active_mcp_mgr)
+
     @manager.register(
         name="compact",
         description="主动触发上下文压缩归档。将过往对话转存至 .agent/transcripts/ 转录文件，并裁剪冗余历史。",
@@ -388,7 +423,7 @@ def create_default_tools(
     def run_compact() -> str:
         return "已收到压缩请求。当前轮次工具执行完毕后，系统将立即触发上下文历史归档与裁剪！"
 
-    # Why: 若外部未传入 subagent_runner，则基于未混入父级控制与后台/团队工具的 base_shared 构造，
+    # Why: 若外部未传入 subagent_runner，则基于未混入父级控制与后台/团队/MCP 工具的 base_shared 构造，
     # 保证默认派发的子代理工作在目标 workdir 且严格隔离父级权限。
     active_runner = (
         subagent_runner
@@ -426,10 +461,39 @@ parent_tools: ToolManager = create_default_tools(
     protocols=default_protocols,
     subagent_runner=default_subagent_runner,
     shared_tool_mgr=shared_tools,
+    mcp_mgr=default_mcp_manager,
 )
 # 向后兼容别名：既有模块与单测仍可通过 default_tools 访问主循环全量工具集
 default_tools: ToolManager = parent_tools
 default_hooks: HookManager = create_default_hooks()
+
+
+def _execute_mcp_tool_with_permission(
+    fn_name: str,
+    args: Dict[str, Any],
+    mcp_mgr: MCPManager,
+) -> str:
+    """按零信任宿主安全策略校验并执行带 `mcp__` 前缀的外部 MCP 工具。"""
+    allowed, reason = mcp_mgr.check_permission(fn_name, args)
+    if not allowed:
+        print("\n" + "=" * 50)
+        print("⚠️  \033[91m[MCP 宿主审批] 外部 MCP 工具执行确认\033[0m")
+        print(f"工具名称: {fn_name}")
+        print(f"调用参数: {json.dumps(args, ensure_ascii=False)}")
+        print(f"策略判定: {reason}")
+        print("=" * 50)
+        try:
+            confirm = prompt_console_input("  是否确认允许执行此外部 MCP 操作？[y/N]: ").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            # 非交互终端或 Ctrl+C 中断一律按安全兜底拒绝
+            confirm = "n"
+
+        if confirm not in ("y", "yes"):
+            print("  [MCP 宿主审批] 结果: 已拒绝操作。")
+            return f"用户在终端拒绝了外部 MCP 工具 '{fn_name}' 的执行操作。"
+        print("  [MCP 宿主审批] 结果: 用户已授权，放行执行。")
+
+    return mcp_mgr.execute(fn_name, args)
 
 
 def execute_tool(
@@ -437,22 +501,32 @@ def execute_tool(
     args: Dict[str, Any],
     tool_mgr: ToolManager,
     hook_mgr: Optional[HookManager] = None,
+    mcp_mgr: Optional[MCPManager] = None,
 ) -> str:
     """
-    经由 `PreToolUse` 与 `PostToolUse` 生命周期切面包装的统一工具执行器。
+    经由 `PreToolUse`、`PostToolUse` 生命周期切面与 MCP 零信任分级审批包装的统一工具执行器。
 
     :param fn_name: 待调用的工具名。
     :param args: 解析后的工具参数字典。
     :param tool_mgr: 目标工具管理器。
     :param hook_mgr: 生命周期钩子管理器；默认使用全局 `default_hooks`。
-    :return: 工具真实输出或被前置切面拦截的拒绝原因文本。
+    :param mcp_mgr: 可选 MCP 插件管理器；未传时尝试从 `tool_mgr._mcp_manager` 解析。
+    :return: 工具真实输出或被前置切面/宿主审批拦截的拒绝原因文本。
     """
     active_hooks = hook_mgr if hook_mgr is not None else default_hooks
     blocked_reason = active_hooks.trigger(HookEvent.PRE_TOOL_USE, fn_name, args)
     if blocked_reason is not None:
         return f"操作被钩子拦截拒绝: {blocked_reason}"
 
-    output = tool_mgr.execute(fn_name, args)
+    if fn_name.startswith("mcp__"):
+        active_mcp_mgr = mcp_mgr if mcp_mgr is not None else getattr(tool_mgr, "_mcp_manager", None)
+        if active_mcp_mgr is None:
+            output = f"MCP 错误: 当前运行时未绑定 MCPManager，无法执行外部工具 '{fn_name}'"
+        else:
+            output = _execute_mcp_tool_with_permission(fn_name, args, active_mcp_mgr)
+    else:
+        output = tool_mgr.execute(fn_name, args)
+
     active_hooks.trigger(HookEvent.POST_TOOL_USE, fn_name, args, output)
     return str(output)
 
@@ -485,6 +559,7 @@ def run_agent_turn(
     bg_mgr: Optional[BackgroundTaskManager] = None,
     cron_mgr: Optional[CronSchedulerManager] = None,
     bus: Optional[MessageBus] = None,
+    mcp_mgr: Optional[MCPManager] = None,
     planning_state: Optional[Dict[str, int]] = None,
     max_turns: Optional[int] = None,
     is_scheduled: bool = False,
@@ -541,6 +616,15 @@ def run_agent_turn(
         else (getattr(active_tools, "_bg_manager", None) or default_bg_manager)
     )
     active_bus = bus if bus is not None else getattr(active_tools, "_bus", None)
+    active_mcp_mgr: Optional[MCPManager]
+    if mcp_mgr is not None:
+        active_mcp_mgr = mcp_mgr
+    elif hasattr(active_tools, "_mcp_manager"):
+        active_mcp_mgr = getattr(active_tools, "_mcp_manager")
+    elif tools is None:
+        active_mcp_mgr = default_mcp_manager
+    else:
+        active_mcp_mgr = None
     # Why: 当外部传入自定义 Mock llm_caller（离线单测或 Demo）且未显式传入 memory_mgr 时，
     # 跳过默认记忆管理器，防止离线测试向真实大模型发起网络请求或写入当前仓库 .agent/memory/。
     active_memory: Optional[MemoryManager]
@@ -582,6 +666,7 @@ def run_agent_turn(
             workdir=workdir,
             skill_loader=skill_loader,
             relevant_memories=relevant_memories,
+            mcp_mgr=active_mcp_mgr,
         )
         if active_messages and active_messages[0].get("role") == "system":
             active_messages[0]["content"] = refreshed_system
@@ -614,8 +699,15 @@ def run_agent_turn(
                 if prepared is not active_messages:
                     active_messages[:] = prepared
 
-                # 4. 携带当前工具的 OpenAI Schema 调用大模型，遇上下文超长时触发响应式应急压缩重试
-                schemas = active_tools.get_schemas()
+                # 4. 动态装配工具池（内置工具 + 已连接 MCP 外部工具），遇上下文超长时触发响应式应急压缩重试
+                base_schemas = active_tools.get_schemas()
+                if active_mcp_mgr is not None:
+                    schemas, _ = active_mcp_mgr.assemble_tool_pool(
+                        base_schemas=base_schemas,
+                        base_handlers=active_tools.get_handlers(),
+                    )
+                else:
+                    schemas = base_schemas
                 try:
                     response_msg = llm_caller(messages=active_messages, tools=schemas)
                 except Exception as exc:
@@ -680,7 +772,13 @@ def run_agent_turn(
                     else:
                         # if verbose:
                         #     print(f"\n[调用工具]: {fn_name}({parsed_args})")q
-                        tool_output = execute_tool(fn_name, parsed_args, active_tools, hook_mgr=active_hooks)
+                        tool_output = execute_tool(
+                            fn_name,
+                            parsed_args,
+                            active_tools,
+                            hook_mgr=active_hooks,
+                            mcp_mgr=active_mcp_mgr,
+                        )
 
                     if verbose:
                         preview = tool_output[:400] + ("..." if len(tool_output) > 400 else "")

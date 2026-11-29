@@ -1,5 +1,5 @@
 """
-__main__.py - `coding_agent.mcp` 底层客户端异常隔离与内置模拟服务离线演示入口
+__main__.py - `coding_agent.mcp` 客户端隔离、内置服务与动态工具池分级审批离线演示入口
 
 用法：
     uv run python -m coding_agent.mcp
@@ -8,11 +8,12 @@ __main__.py - `coding_agent.mcp` 底层客户端异常隔离与内置模拟服�
 from __future__ import annotations
 
 from coding_agent.config import configure_utf8_console
-from coding_agent.mcp import MOCK_SERVERS, MCPClient
+from coding_agent.mcp import MOCK_SERVERS, MCPClient, MCPManager, register_mcp_tools
+from coding_agent.tools import ToolManager
 
 
 def main() -> int:
-    """运行 MCPClient 注册校验、异常隔离边界与内置 MOCK_SERVERS 直连演示。"""
+    """运行 MCPClient 异常隔离、MOCK_SERVERS 直连与 MCPManager 动态装配审批演示。"""
     configure_utf8_console()
 
     print("=" * 70)
@@ -65,6 +66,30 @@ def main() -> int:
         f"[deploy.trigger] -> "
         f"{deploy_client.call_tool('trigger', {'service': 'api', 'env': 'staging'})}"
     )
+
+    print("\n" + "=" * 70)
+    print("演示第三部分：MCPManager 动态工具池装配与零信任分级安全审批")
+    print("=" * 70)
+
+    tool_mgr = ToolManager()
+    mcp_mgr = MCPManager()
+    register_mcp_tools(tool_mgr, mcp_mgr)
+
+    print("[连接 docs] ->", tool_mgr.execute("connect_mcp", {"name": "docs"}).splitlines()[0])
+    print("[连接 deploy] ->", tool_mgr.execute("connect_mcp", {"name": "deploy"}).splitlines()[0])
+
+    schemas, _ = mcp_mgr.assemble_tool_pool(tool_mgr.get_schemas(), tool_mgr.get_handlers())
+    prefixed_names = [s["function"]["name"] for s in schemas if s["function"]["name"].startswith("mcp__")]
+    print(f"[动态工具池] 已装配 MCP 前缀工具 ({len(prefixed_names)}): {prefixed_names}")
+
+    allow_search, reason_search = mcp_mgr.check_permission("mcp__docs__search", {"query": "MCP"})
+    allow_trigger, reason_trigger = mcp_mgr.check_permission(
+        "mcp__deploy__trigger", {"service": "web", "env": "production"}
+    )
+    print(f"[安全策略-只读] mcp__docs__search -> allowed={allow_search}, reason={reason_search}")
+    print(f"[安全策略-高危] mcp__deploy__trigger -> allowed={allow_trigger}, reason={reason_trigger}")
+    print(f"[路由执行] mcp__docs__get_version -> {mcp_mgr.execute('mcp__docs__get_version')}")
+    print(f"[卸载回收] -> {tool_mgr.execute('disconnect_mcp', {'name': 'deploy'})}")
 
     return 0
 
