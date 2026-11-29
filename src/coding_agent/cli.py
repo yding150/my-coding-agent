@@ -1,12 +1,12 @@
 """
-cli.py - Coding Agent 命令行主程序入口（M1.3 基础交互版）
+cli.py - Coding Agent 命令行主程序入口（完整运行时 + Goal 目标自驱动闭环收敛版）
 
 架构角色：
-    对外暴露终端入口 `main()`（对应 `pyproject.toml` 中的 `cagent` 与 `coding-agent` 命令），
+    对外暴露终端入口 `main()`（挂载于 `pyproject.toml` 中的 `cagent` 与 `coding-agent` 命令），
     支持三种使用模式：
-    1. `cagent demo`：无需 API Key 的离线闭环演示（直观观察 `while True` 工具循环全过程）；
-    2. `cagent "<指令>"`：单次执行一条自然语言指令后退出；
-    3. `cagent`（无参数）：进入交互式多轮 REPL 对话模式。
+    1. `cagent demo`：无需 API Key 的离线双阶段演示（One Loop 文件闭环 + Goal Stop Hook 拦截续轮达成闭环）；
+    2. `cagent "<指令>"`：单次执行自然语言或 `/goal <验收条件>` 指令后退出；
+    3. `cagent`（无参数）：进入交互式多轮 REPL（支持 `/goal`、`/goal <条件>`、`/goal clear` 与后台并发调度）。
 """
 
 from __future__ import annotations
@@ -19,7 +19,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Sequence
 
+import coding_agent.runtime as runtime_mod
 from coding_agent.config import WORKDIR, configure_utf8_console, read_repl_line
+from coding_agent.goal import GoalController, GoalEvaluation, MockGoalEvaluator
 from coding_agent.runtime import (
     agent_lock,
     create_default_tools,
@@ -54,12 +56,10 @@ def _make_mock_message(content: Optional[str] = None, tool_calls: Optional[List[
 
 def run_demo_mode() -> int:
     """
-    运行 M1.3 离线闭环演示模式（无需真实 API Key）。
-
-    演示脚本会在系统临时沙箱目录中模拟一次典型的 3 步闭环：
-        第 1 轮：Mock 模型调用 `glob_files` 列出文件；
-        第 2 轮：Mock 模型调用 `write_file` 创建测试文件并读取校验；
-        第 3 轮：Mock 模型结合真实工具输出给出最终中文总结。
+    运行无需真实 API Key 的离线双阶段闭环演示模式：
+        - 第一阶段（M1.3 离线 Demo 模式）：3 轮工具闭环（列目录 -> 写入 `hello_agent.txt` -> 读取验证 -> 总结）；
+        - 第二阶段（Goal Loop 目标闭环）：`/goal` 设立验收条件 -> 第 1 轮口头宣称完成被 `GoalController`
+          拦截（`block`）并注回缺失证据反馈 -> 模型执行命令行验证捕获 `exit_code=0` -> 独立评估器放行（`achieved`）。
     """
     configure_utf8_console()
     print("=" * 65)
@@ -71,7 +71,6 @@ def run_demo_mode() -> int:
         demo_tools = create_default_tools(workdir=demo_workdir)
         demo_messages = create_session_messages(workdir=demo_workdir)
 
-        # 预置一个初始示例文件，便于模型先“看见”目录再创建新文件
         (demo_workdir / "README.txt").write_text("M1 Demo Workspace\n", encoding="utf-8")
 
         step_index = 0
@@ -125,6 +124,67 @@ def run_demo_mode() -> int:
                 workdir=demo_workdir,
                 verbose=True,
             )
+
+            print("\n" + "=" * 65)
+            print("【Goal Loop 离线闭环演示】: 演示独立评估器拦截过早退出并自动续轮达成目标")
+            print("=" * 65)
+
+            mock_eval = MockGoalEvaluator(
+                [
+                    GoalEvaluation(
+                        ok=False,
+                        reason="对话中仅口头声称修好了代码，未见验证命令真实执行输出与 exit_code=0",
+                    ),
+                    GoalEvaluation(
+                        ok=True,
+                        reason="已在工具输出中观测到验证脚本输出 '2 passed' 且 exit_code=0",
+                    ),
+                ]
+            )
+            demo_goal_ctrl = GoalController(evaluator=mock_eval, block_cap=4)
+            demo_goal_tools = create_default_tools(workdir=demo_workdir, goal_controller=demo_goal_ctrl)
+            demo_goal_messages = create_session_messages(workdir=demo_workdir)
+
+            goal_step = 0
+
+            def scripted_goal_llm(messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]):
+                nonlocal goal_step
+                _ = (messages, tools)
+                goal_step += 1
+                if goal_step == 1:
+                    return _make_mock_message(
+                        content="我已经查看过代码并完成修改，现在任务做完了。",
+                        tool_calls=None,
+                    )
+                if goal_step == 2:
+                    return _make_mock_message(
+                        content="收到独立评估器拦截反馈，我立即运行验证命令获取退出码证据。",
+                        tool_calls=[
+                            {
+                                "id": "call_goal_verify",
+                                "name": "run_shell",
+                                "arguments": {
+                                    "command": "python -c \"print('2 passed'); print('exit_code=0')\""
+                                },
+                            }
+                        ],
+                    )
+                return _make_mock_message(
+                    content="已运行验证命令，输出为 `2 passed`，确认 `exit_code=0`。",
+                    tool_calls=None,
+                )
+
+            goal_res = run_agent_turn(
+                "/goal 运行验证脚本直到输出 2 passed 且 exit_code=0",
+                tools=demo_goal_tools,
+                messages=demo_goal_messages,
+                llm_caller=scripted_goal_llm,
+                workdir=demo_workdir,
+                goal_controller=demo_goal_ctrl,
+                verbose=True,
+                return_result=True,
+            )
+            print(f"\n[Goal Demo 结果] status={goal_res.status}, reason={goal_res.reason}")
         finally:
             demo_team = getattr(demo_tools, "_team_manager", None)
             if demo_team is not None:
@@ -134,19 +194,20 @@ def run_demo_mode() -> int:
                 demo_bg.cleanup_all()
 
     print("\n" + "=" * 65)
-    print("Demo 演示结束：共经历 3 轮模型调用完成“列目录 -> 写文件 -> 校验 -> 总结”闭环。")
+    print("Demo 演示结束：已完成工具闭环与 Goal 自驱动拦截续轮闭环演示。")
     print("=" * 65)
     return 0
 
 
 def run_interactive_repl() -> int:
-    """启动交互式多轮命令行 REPL。"""
+    """启动交互式多轮命令行 REPL（支持 `/goal` 命令管理、后台定时/团队唤醒）。"""
     configure_utf8_console()
     print("=" * 65)
     print("Coding Agent 交互式命令行已启动")
     print(f"当前工作区: {WORKDIR}")
     print(f"已挂载工具: {', '.join(default_tools.list_tools())}")
     print(f"可用技能  : {', '.join(default_skill_loader.list_skills()) or '(无)'}")
+    print("目标闭环  : /goal <验收条件> | /goal (查看状态) | /goal clear (清除)")
     print("快捷命令  : 输入 'q' / 'exit' / 'quit' 退出，或运行 `cagent demo` 查看离线演示")
     print("=" * 65)
 
@@ -177,7 +238,7 @@ def run_interactive_repl() -> int:
             snapshot_len = len(session_messages)
             try:
                 # Why: 仅在实际执行本轮交互时持有 agent_lock；等待 input() 期间释放锁，
-                # 以便 queue_processor_loop 在会话空闲时能顺畅唤醒执行到期 Cron 任务。
+                # 以便 queue_processor_loop 在会话空闲时能顺畅唤醒执行到期 Cron 或团队事件。
                 with agent_lock:
                     run_agent_turn(user_input)
             except Exception as exc:
@@ -204,12 +265,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     configure_utf8_console()
     parser = argparse.ArgumentParser(
         prog="cagent",
-        description="Coding Agent 命令行工具（M1.3 单 Agent 工具闭环版）",
+        description="Coding Agent 命令行工具（全功能运行时 + Goal 目标自驱动闭环版）",
     )
     parser.add_argument(
         "prompt",
         nargs="*",
-        help="单次执行指令；传入 `demo` 运行离线模拟演示；留空进入交互式 REPL。",
+        help="单次执行指令（支持 '/goal <条件>'）；传入 `demo` 运行离线双阶段演示；留空进入交互式 REPL。",
     )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -220,13 +281,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return run_demo_mode()
 
     single_prompt = " ".join(args.prompt).strip()
+    label = "单次目标命令" if single_prompt.startswith("/goal") else "单次指令"
     print("=" * 60)
     print(f"工作区: {WORKDIR}")
-    print(f"正在执行单次指令: {single_prompt}")
+    print(f"正在执行{label}: {single_prompt}")
     print("=" * 60)
     try:
         with agent_lock:
+            runtime_mod.last_session_result = None
             run_agent_turn(single_prompt)
+            last_res = getattr(runtime_mod, "last_session_result", None)
+            if (
+                last_res is not None
+                and getattr(last_res, "status", None) in ("achieved", "failed", "limit", "defer", "error")
+                and getattr(last_res, "reason", "")
+            ):
+                print(f"\n[goal] {last_res.status}: {last_res.reason}")
     except Exception as exc:
         print(f"\n[执行失败]: {exc}", file=sys.stderr)
         return 1

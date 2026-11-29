@@ -4,10 +4,15 @@ test_goal_loop.py - M9.1 目标数据模型、防 Prompt 注入评估器、控�
 
 import io
 import json
+import tempfile
 import unittest
 from contextlib import redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import coding_agent.cli as cli_mod
+import coding_agent.runtime as runtime_mod
 from coding_agent.background.manager import BackgroundTaskManager
 from coding_agent.goal import (
     CLEAR_ALIASES,
@@ -26,6 +31,12 @@ from coding_agent.goal import (
 )
 from coding_agent.goal.__main__ import main as goal_demo_main
 from coding_agent.goal.evaluator import _parse_json_object, _plain_content
+from coding_agent.hooks import HookManager
+from coding_agent.runtime import (
+    build_system_prompt,
+    create_default_tools,
+    run_agent_turn,
+)
 from coding_agent.tools import ToolManager
 from coding_agent.workflow.tools import WorkflowTool
 
@@ -361,6 +372,288 @@ class TestGoalLoop(unittest.TestCase):
         self.assertIn("[防注入封装] tools=None", out)
         self.assertIn("[第2轮达成]", out)
         self.assertIn("[熔断演进 (block_cap=2)] 1=block, 2=block, 3=limit", out)
+
+
+def _mock_chat_msg(content=None, tool_calls=None):
+    """构造 Mock ChatCompletionMessage 对象供 M9.2 主循环测试使用。"""
+    tc_objs = []
+    for tc in tool_calls or []:
+        tc_objs.append(
+            SimpleNamespace(
+                id=tc["id"],
+                type="function",
+                function=SimpleNamespace(
+                    name=tc["name"],
+                    arguments=json.dumps(tc["arguments"], ensure_ascii=False),
+                ),
+            )
+        )
+    return SimpleNamespace(content=content, tool_calls=tc_objs)
+
+
+class TestGoalRuntimeIntegration(unittest.TestCase):
+    """验证 M9.2 Stop Hook 闭环在 `runtime.py` 与 `cli.py` 中的集成与安全边界。"""
+
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.workdir = Path(self.temp_dir.name).resolve()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_parent_tools_mounts_goal_status_only_and_shared_tools_stay_clean(self):
+        """parent_tools 仅挂载只读 goal_status；set_goal/clear_goal 严禁暴露，Prompt 含 Goal 规范。"""
+        parent_names = set(runtime_mod.parent_tools.list_tools())
+        default_names = set(runtime_mod.default_tools.list_tools())
+        shared_names = set(runtime_mod.shared_tools.list_tools())
+        sub_names = set(runtime_mod.default_subagent_runner.tools.list_tools())
+
+        self.assertIn("goal_status", parent_names)
+        self.assertIn("goal_status", default_names)
+        self.assertNotIn("goal_status", shared_names)
+        self.assertNotIn("goal_status", sub_names)
+        for forbidden in ("set_goal", "clear_goal", "clear"):
+            self.assertNotIn(forbidden, parent_names)
+            self.assertNotIn(forbidden, shared_names)
+
+        prompt_text = build_system_prompt(workdir=self.workdir)
+        self.assertIn("目标自驱动闭环规范", prompt_text)
+        self.assertIn("goal_status", prompt_text)
+        self.assertIn("/goal", prompt_text)
+
+    def test_plain_prompt_without_goal_allows_normal_exit_without_calling_evaluator(self):
+        """未设 /goal 时，run_agent_turn 应直接放行且默认返回 str（支持 return_result=True）。"""
+        evaluator = MockGoalEvaluator([])
+        ctrl = GoalController(evaluator=evaluator)
+        tools = create_default_tools(workdir=self.workdir, goal_controller=ctrl)
+
+        reply = run_agent_turn(
+            "帮我打个招呼",
+            tools=tools,
+            hooks=HookManager(),
+            messages=[],
+            llm_caller=lambda **_kwargs: _mock_chat_msg(content="你好，这是常规回答。"),
+            workdir=self.workdir,
+            goal_controller=ctrl,
+            verbose=False,
+        )
+        self.assertIsInstance(reply, str)
+        self.assertEqual(reply, "你好，这是常规回答。")
+        self.assertEqual(len(evaluator.calls), 0)
+        self.assertIsNotNone(runtime_mod.last_session_result)
+        self.assertEqual(runtime_mod.last_session_result.status, "allow")
+
+        res = run_agent_turn(
+            "再打个招呼",
+            tools=tools,
+            hooks=HookManager(),
+            messages=[],
+            llm_caller=lambda **_kwargs: _mock_chat_msg(content="你好！"),
+            workdir=self.workdir,
+            goal_controller=ctrl,
+            verbose=False,
+            return_result=True,
+        )
+        self.assertIsInstance(res, SessionResult)
+        self.assertEqual(res.status, "allow")
+        self.assertEqual(res.text, "你好！")
+
+    def test_goal_command_status_clear_and_block_to_achieved_loop(self):
+        """验证 /goal 状态查询、清除，以及 Stop Hook 拦截虚报并自动续轮直到达成。"""
+        evaluator = MockGoalEvaluator(
+            [
+                GoalEvaluation(ok=False, reason="未见命令行真实执行与 exit_code=0 日志"),
+                GoalEvaluation(ok=True, reason="已运行命令且输出包含 GOAL_VERIFY_OK"),
+            ]
+        )
+        ctrl = GoalController(evaluator=evaluator, block_cap=4)
+        tools = create_default_tools(workdir=self.workdir, goal_controller=ctrl)
+        hooks = HookManager()
+
+        # 1. /goal 查询无活跃目标
+        status_out = run_agent_turn("/goal", tools=tools, hooks=hooks, messages=[], verbose=False)
+        self.assertIn("当前没有活跃的目标", status_out)
+
+        # 2. /goal <条件> 触发先拦截后达成闭环
+        msgs = []
+        turn_idx = 0
+
+        def scripted_llm(messages, tools):
+            nonlocal turn_idx
+            _ = tools
+            turn_idx += 1
+            if turn_idx == 1:
+                return _mock_chat_msg(content="我已经修改完成，任务结束了。")
+            if turn_idx == 2:
+                self.assertIn("[Goal 目标未达成，自动继续推进]", messages[-1]["content"])
+                self.assertIn("未见命令行真实执行", messages[-1]["content"])
+                return _mock_chat_msg(
+                    tool_calls=[
+                        {
+                            "id": "call_goal_1",
+                            "name": "run_shell",
+                            "arguments": {"command": "python -c \"print('GOAL_VERIFY_OK')\""},
+                        }
+                    ]
+                )
+            return _mock_chat_msg(content="验证输出 GOAL_VERIFY_OK，exit_code=0。")
+
+        res = run_agent_turn(
+            "/goal 运行脚本输出 GOAL_VERIFY_OK",
+            tools=tools,
+            hooks=hooks,
+            messages=msgs,
+            llm_caller=scripted_llm,
+            workdir=self.workdir,
+            goal_controller=ctrl,
+            verbose=False,
+            return_result=True,
+        )
+        self.assertEqual(res.status, "achieved")
+        self.assertIn("GOAL_VERIFY_OK", res.reason)
+        self.assertIsNone(ctrl.active)
+        self.assertEqual(turn_idx, 3)
+
+        # 3. 设新目标后 /goal clear 可平滑清除
+        ctrl.set_goal("临时测试目标")
+        cleared_out = run_agent_turn("/goal clear", tools=tools, hooks=hooks, messages=[], verbose=False)
+        self.assertIn("目标已清除", cleared_out)
+        self.assertIsNone(ctrl.active)
+
+    def test_goal_limit_failed_and_defer_decisions_in_runtime(self):
+        """验证 runtime 中 block_cap 熔断 (limit)、不可行 (failed) 与后台运行挂起 (defer)。"""
+        # 1. limit
+        ctrl_limit = GoalController(
+            evaluator=MockGoalEvaluator(
+                [GoalEvaluation(ok=False, reason="缺凭证1"), GoalEvaluation(ok=False, reason="缺凭证2")]
+            ),
+            block_cap=1,
+        )
+        tools_limit = create_default_tools(workdir=self.workdir, goal_controller=ctrl_limit)
+        res_limit = run_agent_turn(
+            "/goal 触发熔断",
+            tools=tools_limit,
+            hooks=HookManager(),
+            messages=[],
+            llm_caller=lambda **_kwargs: _mock_chat_msg(content="先停一下"),
+            workdir=self.workdir,
+            goal_controller=ctrl_limit,
+            verbose=False,
+            return_result=True,
+        )
+        self.assertEqual(res_limit.status, "limit")
+        self.assertIsNotNone(ctrl_limit.active)
+
+        # 2. failed (impossible=True)
+        ctrl_fail = GoalController(
+            evaluator=MockGoalEvaluator(
+                [GoalEvaluation(ok=False, reason="前置库不存在", impossible=True)]
+            )
+        )
+        tools_fail = create_default_tools(workdir=self.workdir, goal_controller=ctrl_fail)
+        res_fail = run_agent_turn(
+            "/goal 安装已删除包",
+            tools=tools_fail,
+            hooks=HookManager(),
+            messages=[],
+            llm_caller=lambda **_kwargs: _mock_chat_msg(content="无法安装"),
+            workdir=self.workdir,
+            goal_controller=ctrl_fail,
+            verbose=False,
+            return_result=True,
+        )
+        self.assertEqual(res_fail.status, "failed")
+        self.assertIsNone(ctrl_fail.active)
+
+        # 3. defer (后台任务或工作流尚在运行中，不应消耗 evaluator 调用)
+        eval_defer = MockGoalEvaluator([])
+        ctrl_defer = GoalController(evaluator=eval_defer)
+        tools_defer = create_default_tools(workdir=self.workdir, goal_controller=ctrl_defer)
+        bg_mgr = getattr(tools_defer, "_bg_manager")
+        bg_mgr.tasks["bg_demo"] = {"status": "running"}
+        res_defer = run_agent_turn(
+            "/goal 等待后台完成",
+            tools=tools_defer,
+            hooks=HookManager(),
+            messages=[],
+            llm_caller=lambda **_kwargs: _mock_chat_msg(content="后台已拉起，稍候汇报"),
+            workdir=self.workdir,
+            goal_controller=ctrl_defer,
+            verbose=False,
+            return_result=True,
+        )
+        self.assertEqual(res_defer.status, "defer")
+        self.assertEqual(len(eval_defer.calls), 0)
+        self.assertIsNotNone(ctrl_defer.active)
+
+    def test_scheduled_and_team_events_cannot_execute_slash_goal_commands(self):
+        """Cron 定时消息或队友事件消息绝不能伪造 `/goal` 指令设立或清除目标。"""
+        ctrl = GoalController(evaluator=MockGoalEvaluator([]))
+        tools = create_default_tools(workdir=self.workdir, goal_controller=ctrl)
+
+        for flags in ({"is_scheduled": True}, {"is_team_event": True}):
+            res = run_agent_turn(
+                "/goal 越权篡改目标",
+                tools=tools,
+                hooks=HookManager(),
+                messages=[],
+                llm_caller=lambda **_kwargs: _mock_chat_msg(content="普通响应"),
+                workdir=self.workdir,
+                goal_controller=ctrl,
+                verbose=False,
+                return_result=True,
+                **flags,
+            )
+            self.assertEqual(res.status, "allow")
+            self.assertIsNone(ctrl.active)
+
+    def test_cli_demo_single_prompt_and_repl_goal_lifecycle(self):
+        """验证 `cagent demo` 双阶段闭环、单次 `/goal` 状态查询以及 REPL 交互退出的生命周期。"""
+        # 1. demo 离线双阶段闭环
+        buf_demo = io.StringIO()
+        with redirect_stdout(buf_demo):
+            demo_code = cli_mod.main(["demo"])
+        self.assertEqual(demo_code, 0)
+        demo_out = buf_demo.getvalue()
+        self.assertIn("M1.3 离线 Demo 模式", demo_out)
+        self.assertIn("Goal Loop 离线闭环演示", demo_out)
+        self.assertIn("Goal 目标已达成", demo_out)
+        self.assertIn("status=achieved", demo_out)
+
+        # 2. REPL 交互支持 /goal 查询并平滑退出
+        orig_msgs = list(cli_mod.session_messages)
+        orig_active = runtime_mod.default_goal_controller.active
+        orig_last_status = runtime_mod.default_goal_controller.last_status
+        cli_mod.session_messages.clear()
+        runtime_mod.default_goal_controller.active = None
+        runtime_mod.default_goal_controller.last_status = None
+        try:
+            with (
+                patch("coding_agent.cli.start_runtime_threads"),
+                patch("coding_agent.cli.stop_runtime_threads"),
+                patch(
+                    "coding_agent.cli.read_repl_line",
+                    side_effect=[(False, "/goal"), (False, "exit")],
+                ),
+            ):
+                buf_repl = io.StringIO()
+                with redirect_stdout(buf_repl):
+                    repl_code = cli_mod.run_interactive_repl()
+            self.assertEqual(repl_code, 0)
+            repl_out = buf_repl.getvalue()
+            self.assertIn("目标闭环  : /goal <验收条件>", repl_out)
+            self.assertIn("当前没有活跃的目标", repl_out)
+
+            # 3. 单次 CLI `/goal` 命令
+            buf_single = io.StringIO()
+            with redirect_stdout(buf_single):
+                single_code = cli_mod.main(["/goal"])
+            self.assertEqual(single_code, 0)
+            self.assertIn("当前没有活跃的目标", buf_single.getvalue())
+        finally:
+            cli_mod.session_messages[:] = orig_msgs
+            runtime_mod.default_goal_controller.active = orig_active
+            runtime_mod.default_goal_controller.last_status = orig_last_status
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 """
-runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M8.2 全套底层、团队、MCP 与工作流运行时）
+runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M9.2 全套运行时与 Goal 自驱动闭环）
 
 架构角色：
     连接“大模型大脑 (`coding_agent.llm`)”、“本地工具手脚 (`coding_agent.tools`)”、
@@ -7,7 +7,8 @@ runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M8.2 �
     “双轨计划系统 (`coding_agent.tasks`: 会话 Todo + 持久 DAG 任务图)”、“四步上下文压缩 (`coding_agent.context`)”、
     “跨会话持久记忆 (`coding_agent.memory`)”、“双轨代理 (`coding_agent.subagent` + `coding_agent.teams`)”、
     “异步后台任务 (`coding_agent.background`)”、“Cron 定时调度及并发唤醒 (`coding_agent.cron`)”、
-    “MCP 外部插件与零信任动态工具池 (`coding_agent.mcp`)”以及“确定性工作流编排 (`coding_agent.workflow`)”的核心驱动引擎。
+    “MCP 外部插件与零信任动态工具池 (`coding_agent.mcp`)”、“确定性工作流编排 (`coding_agent.workflow`)”
+    以及“目标自驱动闭环与独立评估器 (`coding_agent.goal`)”的核心驱动引擎。
 
 解决的核心痛点：
     1. 将大模型纯文本对话升级为“思考 -> 切面审批/执行工具 -> 观察真实输出 -> 总结回复”的多轮闭环；
@@ -21,15 +22,16 @@ runtime.py - Coding Agent 单 Agent 主循环驱动引擎（已集成 M2~M8.2 �
     9. 通过 `MessageBus` + `TeamProtocols` + `TeamManager` 启动常驻队友并在 `queue_processor_loop` 中消费 Lead 收件箱自动唤醒；
     10. 通过 `MCPManager.assemble_tool_pool()` 每轮动态拼接 `mcp__*` 工具并实施零信任分级人工审批；
     11. 通过 `WorkflowRegistry` + `WorkflowTool` 暴露确定性并发工作流流水线并支持 `.agent/workflows/` 断点续跑；
-    12. 严格遵守 OpenAI `assistant(tool_calls)` 与 `tool(tool_call_id)` 的消息配对协议，并受 `MAX_AGENT_TURNS` 保护。
+    12. 通过 `/goal` 与 `GoalController` 在退出边界触发无工具防注入独立评估器，阻止虚报早退并自动续轮推进直到目标达成；
+    13. 严格遵守 OpenAI `assistant(tool_calls)` 与 `tool(tool_call_id)` 的消息配对协议，并受 `MAX_AGENT_TURNS` 保护。
 
 暴露的核心接口：
-    - `build_system_prompt`: 生成绑定工作区、轻量技能目录、双轨计划/代理规范、工作流/MCP 规范、后台/定时指引及召回记忆的系统提示词
-    - `create_shared_tools` / `create_default_*` (`subagent_runner`, `task_store`, `bg_manager`, `cron_manager`, `bus`, `protocols`, `team_manager`, `mcp_manager`, `workflow_registry`, `workflow_runner`, `tools`, `hooks`, `compactor`, `memory_manager`)
-    - `shared_tools` / `parent_tools` / `default_tools` / `BG_MANAGER` / `CRON_MANAGER` / `BUS` / `PROTOCOLS` / `TEAM_MGR` / `MCP_MGR` / `WORKFLOW_REGISTRY` / `WORKFLOW_RUNNER` / `WF_TOOL_ADAPTER`
-    - `agent_lock` / `RUNTIME_STOP` / `runtime_threads` / `format_team_events` / `cron_scheduler_loop` / `queue_processor_loop` / `start_runtime_threads` / `stop_runtime_threads`
+    - `build_system_prompt`: 生成绑定工作区、轻量技能目录、Goal/工作流/MCP/双轨计划/代理规范、后台定时指引及召回记忆的系统提示词
+    - `create_shared_tools` / `create_default_*` (`subagent_runner`, `task_store`, `bg_manager`, `cron_manager`, `bus`, `protocols`, `team_manager`, `mcp_manager`, `workflow_registry`, `workflow_runner`, `goal_evaluator`, `goal_controller`, `tools`, `hooks`, `compactor`, `memory_manager`)
+    - `shared_tools` / `parent_tools` / `default_tools` / `BG_MANAGER` / `CRON_MANAGER` / `BUS` / `PROTOCOLS` / `TEAM_MGR` / `MCP_MGR` / `WORKFLOW_REGISTRY` / `WORKFLOW_RUNNER` / `WF_TOOL_ADAPTER` / `GOAL_EVALUATOR` / `GOAL_CONTROLLER`
+    - `agent_lock` / `RUNTIME_STOP` / `runtime_threads` / `last_session_result` / `format_team_events` / `cron_scheduler_loop` / `queue_processor_loop` / `start_runtime_threads` / `stop_runtime_threads`
     - `execute_tool`: 经由 `PreToolUse` / `PostToolUse` 切面与 MCP 零信任审批包装的安全工具执行函数
-    - `run_agent_turn`: 执行单次用户输入、定时唤醒或团队事件驱动的多轮闭环
+    - `run_agent_turn`: 执行单次用户输入（含 `/goal`）、定时唤醒或团队事件驱动的多轮闭环
     - `create_session_messages` / `session_messages` / `default_*`
 """
 
@@ -44,6 +46,8 @@ from typing import Any, Callable, Dict, List, Optional
 
 from coding_agent.background import BackgroundTaskManager, register_background_tools
 from coding_agent.config import (
+    GOAL_BLOCK_CAP,
+    GOAL_EVALUATOR_MODEL_ID,
     MAILBOX_DIR,
     MAX_AGENT_TURNS,
     MEMORY_DIR,
@@ -60,6 +64,13 @@ from coding_agent.config import (
 )
 from coding_agent.context import ContextCompactor
 from coding_agent.cron import CronSchedulerManager, register_cron_tools
+from coding_agent.goal import (
+    CLEAR_ALIASES,
+    GoalController,
+    PromptGoalEvaluator,
+    SessionResult,
+    register_goal_tools,
+)
 from coding_agent.hooks import HookEvent, HookManager, register_default_hooks
 from coding_agent.hooks.builtins import turn_tool_summary_scope
 from coding_agent.llm import assistant_message_to_dict, call_llm, parse_tool_arguments
@@ -112,6 +123,13 @@ default_workflow_registry: WorkflowRegistry = WorkflowRegistry()
 WORKFLOW_REGISTRY: WorkflowRegistry = default_workflow_registry
 default_workflow_runner: WorkflowAgentRunner = WorkflowAgentRunner()
 WORKFLOW_RUNNER: WorkflowAgentRunner = default_workflow_runner
+default_goal_evaluator: PromptGoalEvaluator = PromptGoalEvaluator(model=GOAL_EVALUATOR_MODEL_ID)
+GOAL_EVALUATOR: PromptGoalEvaluator = default_goal_evaluator
+default_goal_controller: GoalController = GoalController(
+    evaluator=default_goal_evaluator,
+    block_cap=GOAL_BLOCK_CAP,
+)
+GOAL_CONTROLLER: GoalController = default_goal_controller
 default_compactor: ContextCompactor = ContextCompactor(TRANSCRIPT_DIR, TOOL_RESULTS_DIR)
 default_memory_mgr: MemoryManager = MemoryManager(MEMORY_DIR, workdir=WORKDIR)
 # Why: 前台用户输入、后台 Cron 消费者与 Lead 团队事件线程共享 session_messages，
@@ -120,6 +138,7 @@ agent_lock: threading.RLock = threading.RLock()
 RUNTIME_STOP: threading.Event = threading.Event()
 runtime_threads: List[threading.Thread] = []
 session_messages: List[Dict[str, Any]] = []
+last_session_result: Optional[SessionResult] = None
 rounds_since_planning: int = 0
 PLANNING_GUARD_THRESHOLD: int = 5
 # 规划与任务分解类工具（调用 Todo、持久 DAG 任务图、Subagent、团队队友或确定性工作流均视为主动推进计划）
@@ -169,6 +188,14 @@ def build_system_prompt(
         "1. 脚本化流水线：无需在主循环逐轮协调，调用 `Workflow(name='review-changes', args={'changes': ...})` 即可在受信任编排运行时内并发执行多维审查与对抗核验；\n"
         "2. 确定性断点续跑：所有步骤日志持久化于 `.agent/workflows/`，传入历史 `resume_from_run_id` 可直接命中缓存回放，免去重复开销。"
     )
+    goal_section = (
+        "【目标自驱动闭环规范 (Goal Loop Rules)】：\n"
+        "“模型不再调用工具，只代表这一轮想停；目标是否完成，再交给独立判断器。”\n"
+        "1. 务实汇报：每次执行测试、编译、校验或修复命令后，必须在对话中明确报告完整命令与实际输出/退出码（如 `exit_code=0`）；\n"
+        "2. 严禁口头谎报：独立评估器只读对话事实且没有任何工具权限，仅凭确凿日志与退出码判断，禁止仅口头声称“已经修好”而缺少运行验证凭证；\n"
+        "3. 自动纠错续轮：若独立评估器判定未满足并被 Stop Hook 拦截退回，系统会将缺少证据的反馈注回对话，必须继续调用工具排查验证；\n"
+        "4. 只读查询边界：你可通过只读工具 `goal_status` 查看当前活跃目标及驳回反馈；验收目标仅由用户通过 `/goal` 命令设立或清除，模型无权自设或篡改。"
+    )
 
     sections = [
         (
@@ -185,6 +212,7 @@ def build_system_prompt(
             f"面对跨模块长期并行工程，应先向用户简述分工方案并等待用户批准后再调用 `spawn_teammate`；收到队友的 `plan_approval_request` 时须调用 `approve_plan` 放行或驳回；"
             f"严禁在主循环使用 `Start-Sleep` 忙等，也严禁用 `read_file` 或 Shell 直接读取 `.agent/mailboxes/`（请使用 `read_inbox` 或等待系统在轮次间自动注入收件箱）；"
             f"若已在当前轮次内完成审批、核验与关机，请仅输出一次最终总结；当因 `[Team events 团队动态事件]` 被后台唤醒且仅包含 `shutdown_response`（关机下线）或 `idle_notification`（状态就绪）、无新增业务结果时，只需一句话简短确认状态即可，不要重复输出已汇报过的完整任务总结。\n\n"
+            f"{goal_section}\n\n"
             f"{workflow_section}\n\n"
             f"{mcp_section}\n\n"
             f"【基本工作准则】：\n"
@@ -340,6 +368,25 @@ def create_default_workflow_runner(
     return WorkflowAgentRunner(llm_caller=llm_caller)
 
 
+def create_default_goal_evaluator(
+    model: Optional[str] = None,
+    llm_caller: Optional[Callable[..., Any]] = None,
+) -> PromptGoalEvaluator:
+    """创建独立无工具 Goal 目标完成度评估器。"""
+    target_model = GOAL_EVALUATOR_MODEL_ID if model is None else model
+    return PromptGoalEvaluator(model=target_model, llm_caller=llm_caller)
+
+
+def create_default_goal_controller(
+    evaluator: Optional[Any] = None,
+    block_cap: Optional[int] = None,
+) -> GoalController:
+    """创建默认会话级 `GoalController` Stop Hook 仲裁控制器。"""
+    active_eval = evaluator if evaluator is not None else create_default_goal_evaluator()
+    cap = GOAL_BLOCK_CAP if block_cap is None else block_cap
+    return GoalController(evaluator=active_eval, block_cap=cap)
+
+
 def create_default_subagent_runner(
     tool_mgr: Optional[ToolManager] = None,
     workdir: Optional[Path] = None,
@@ -373,6 +420,7 @@ def create_default_tools(
     workflow_registry: Optional[WorkflowRegistry] = None,
     workflow_runner: Optional[Any] = None,
     workflow_store_dir: Optional[Path] = None,
+    goal_controller: Optional[GoalController] = None,
 ) -> ToolManager:
     """
     创建并装配父级主循环工具集 `parent_tools`。
@@ -384,6 +432,7 @@ def create_default_tools(
         - 团队协同：`spawn_teammate`, `send_message`, `request_plan`, `approve_plan`, `request_shutdown`, `list_teammates`, `read_inbox`；
         - MCP 外部插件：`connect_mcp`, `list_mcp_servers`, `disconnect_mcp`；
         - 确定性工作流：`Workflow`, `list_workflows`；
+        - 目标闭环（只读）：`goal_status`（严禁暴露 `set_goal` / `clear_goal`）；
         - 代理与控制：`compact`, `task`。
     """
     target_workdir = workdir or WORKDIR
@@ -474,6 +523,12 @@ def create_default_tools(
     )
     setattr(manager, "_workflow_tool", wf_tool)
 
+    active_goal_ctrl = (
+        goal_controller if goal_controller is not None else create_default_goal_controller()
+    )
+    register_goal_tools(manager, active_goal_ctrl)
+    setattr(manager, "_goal_controller", active_goal_ctrl)
+
     @manager.register(
         name="compact",
         description="主动触发上下文压缩归档。将过往对话转存至 .agent/transcripts/ 转录文件，并裁剪冗余历史。",
@@ -524,6 +579,7 @@ parent_tools: ToolManager = create_default_tools(
     workflow_registry=default_workflow_registry,
     workflow_runner=default_workflow_runner,
     workflow_store_dir=WORKFLOW_RUNTIME_DIR,
+    goal_controller=default_goal_controller,
 )
 default_workflow_tool: WorkflowTool = getattr(parent_tools, "_workflow_tool")
 WF_TOOL_ADAPTER: WorkflowTool = default_workflow_tool
@@ -624,50 +680,37 @@ def run_agent_turn(
     cron_mgr: Optional[CronSchedulerManager] = None,
     bus: Optional[MessageBus] = None,
     mcp_mgr: Optional[MCPManager] = None,
+    goal_controller: Optional[GoalController] = None,
     planning_state: Optional[Dict[str, int]] = None,
     max_turns: Optional[int] = None,
     is_scheduled: bool = False,
     is_team_event: bool = False,
     lock: Optional[Any] = None,
     verbose: bool = True,
-) -> str:
+    return_result: bool = False,
+) -> Any:
     """
-    执行一次用户输入、定时调度或团队收件箱事件触发的单 Agent 闭环（核心 `while True` 循环）。
+    执行一次用户输入（含 `/goal` 目标管理）、定时调度或团队收件箱事件触发的单 Agent 闭环。
 
     运行流程：
-        1. 若非定时/团队自动唤醒，触发 `UserPromptSubmit` 切面；追加 `user` 消息；
-        2. 会话启动前按需召回跨会话记忆并刷新顶部 `system` 提示词；
-        3. 每次调用大模型前注入已就绪的 `<task_notification>` 后台通知，并执行 `ContextCompactor.prepare()` 四步压缩管线；
-        4. 调用大模型（携带 `tools.get_schemas()`），遇上下文超长异常则执行 `reactive_compact` 自愈重试；
-        5. 若模型**未发起** `tool_calls`，触发 `Stop` 切面（若 `Stop` 返回强行续轮指令则注入并继续，
-           否则提炼/整理跨会话记忆并返回最终文本）；
-        6. 若模型**发起了** `tool_calls`，通过 `execute_tool()` 依次经历 `PreToolUse`、`PostToolUse`，
+        1. 对用户手动输入解析 `/goal`（查看、清除或设立验收条件），禁止后台/团队消息注入 `/goal`；
+        2. 若非定时/团队自动唤醒，触发 `UserPromptSubmit` 切面；追加 `user` 消息；
+        3. 会话启动前按需召回跨会话记忆并刷新顶部 `system` 提示词；
+        4. 每次调用大模型前注入已就绪的 `<task_notification>` 后台通知，并执行 `ContextCompactor.prepare()`；
+        5. 动态装配 MCP 工具池并调用大模型，遇上下文超长异常则执行 `reactive_compact` 自愈重试；
+        6. 若模型**未发起** `tool_calls`，依次交给 `GoalController.evaluate_after_turn()` 与 `Stop` 切面裁决
+           （`block` 自动注回缺失证据续轮，`achieved`/`allow` 提炼跨会话记忆并退出，`defer`/`limit`/`failed` 按规范退出）；
+        7. 若模型**发起了** `tool_calls`，经由 `execute_tool()` 依次经历 `PreToolUse`、零信任 MCP 审批与 `PostToolUse`，
            按 `tool_call_id` 配对回填 `role="tool"`；
-        7. 执行连续未规划守卫（`rounds_since_planning >= 5`）以及主动 `compact` 归档裁剪；
-        8. 回到步骤 3 让模型“看见”工具结果，直到给出最终回复或触发 `max_turns` 上限保护。
+        8. 执行连续未规划守卫（`rounds_since_planning >= 5`）以及主动 `compact` 归档裁剪，直到给出最终回复或触发 `max_turns`。
 
-    :param prompt: 用户本轮输入的自然语言指令、定时任务提示词或团队收件箱事件摘要。
-    :param tools: 工具管理器，默认使用绑定 `WORKDIR` 的 `default_tools`。
-    :param hooks: 生命周期钩子管理器，默认使用 `default_hooks`。
-    :param messages: 对话消息列表（原地追加更新），默认使用模块级 `session_messages`。
-    :param llm_caller: 模型调用函数（默认 `call_llm`，测试或 Demo 可传入 Mock 函数）。
-    :param workdir: 工作区根目录（用于生成或刷新 system 消息）。
-    :param skill_loader: 可选技能加载器（用于生成或刷新 system 消息中的轻量技能目录）。
-    :param todo_mgr: 可选外部 Todo 管理器（仅作语义标注；若需绑定工具请通过 `create_default_tools(..., todo_mgr=...)` 传入）。
-    :param compactor: 可选上下文压缩器；默认使用绑定 `.agent/` 目录的 `default_compactor`。
-    :param memory_mgr: 可选跨会话记忆管理器；使用默认 `call_llm` 时默认启用 `default_memory_mgr`。
-    :param bg_mgr: 可选异步后台任务管理器；未传时优先复用 `tools` 关联的后台管理器，否则回退 `default_bg_manager`。
-    :param cron_mgr: 可选 Cron 定时调度管理器（语义对齐参数，实际工具由 `tools` 装配持有）。
-    :param planning_state: 可选的连续未规划计数字典 `{"rounds_since_planning": int}`；
-        传入自定义 `messages` 时默认隔离新建，未传 `messages` 时默认使用模块级计数器。
-    :param max_turns: 单次用户提问最多允许的模型调用轮数，默认取 `MAX_AGENT_TURNS`。
-    :param is_scheduled: 是否来自 `queue_processor_loop` 的后台 Cron 定时唤醒。
-    :param is_team_event: 是否来自 `queue_processor_loop` 的 Lead 收件箱团队事件唤醒。
-    :param lock: 可选显式并发互斥锁；默认会话（`messages=None`）会自动受 `agent_lock` 保护。
-    :param verbose: 是否向终端打印工具调用与助手回答过程。
-    :return: 模型最终输出的回复文本（若超限则返回提示文本）。
+    :param goal_controller: 可选会话级 Goal Stop Hook 控制器；未传时优先复用 `tools._goal_controller`，
+        默认会话回退至全局 `default_goal_controller`。
+    :param return_result: 为 True 时返回结构化 `SessionResult`；默认 False 保持向后兼容返回 `str` 文本，
+        同时最新终态始终同步记录在模块变量 `last_session_result` 中。
+    :return: 默认返回回复文本 `str`（`return_result=True` 时返回 `SessionResult`）。
     """
-    global rounds_since_planning
+    global rounds_since_planning, last_session_result
 
     # 显式保留 todo_mgr / cron_mgr 语义入参供未来会话重构对齐，当前由 tools 闭包持有
     _ = (todo_mgr, cron_mgr)
@@ -680,6 +723,11 @@ def run_agent_turn(
         else (getattr(active_tools, "_bg_manager", None) or default_bg_manager)
     )
     active_bus = bus if bus is not None else getattr(active_tools, "_bus", None)
+    active_wf_tool: Optional[WorkflowTool] = (
+        getattr(active_tools, "_workflow_tool", None)
+        if hasattr(active_tools, "_workflow_tool")
+        else (default_workflow_tool if tools is None else None)
+    )
     active_mcp_mgr: Optional[MCPManager]
     if mcp_mgr is not None:
         active_mcp_mgr = mcp_mgr
@@ -689,6 +737,17 @@ def run_agent_turn(
         active_mcp_mgr = default_mcp_manager
     else:
         active_mcp_mgr = None
+
+    active_goal_ctrl: Optional[GoalController]
+    if goal_controller is not None:
+        active_goal_ctrl = goal_controller
+    elif hasattr(active_tools, "_goal_controller"):
+        active_goal_ctrl = getattr(active_tools, "_goal_controller")
+    elif tools is None:
+        active_goal_ctrl = default_goal_controller
+    else:
+        active_goal_ctrl = None
+
     # Why: 当外部传入自定义 Mock llm_caller（离线单测或 Demo）且未显式传入 memory_mgr 时，
     # 跳过默认记忆管理器，防止离线测试向真实大模型发起网络请求或写入当前仓库 .agent/memory/。
     active_memory: Optional[MemoryManager]
@@ -698,6 +757,44 @@ def run_agent_turn(
         active_memory = default_memory_mgr
     else:
         active_memory = None
+
+    def _finalize_turn(text: str, *, status: str, reason: str = "") -> Any:
+        global last_session_result
+        res_obj = SessionResult(text=text, status=status, reason=reason)
+        last_session_result = res_obj
+        if active_goal_ctrl is not None:
+            setattr(active_goal_ctrl, "last_session_result", res_obj)
+        return res_obj if return_result else text
+
+    # 1. 仅允许人类前台输入解析并执行 /goal 命令；后台 Cron / 团队信箱消息绝不允许自设或篡改目标
+    stripped_prompt = prompt.strip()
+    if not is_scheduled and not is_team_event and (
+        stripped_prompt == "/goal" or stripped_prompt.startswith("/goal ")
+    ):
+        cmd_ctrl = active_goal_ctrl if active_goal_ctrl is not None else default_goal_controller
+        active_goal_ctrl = cmd_ctrl
+        if stripped_prompt == "/goal":
+            status_text = cmd_ctrl.status()
+            if verbose:
+                print(f"\n{status_text}")
+            return _finalize_turn(status_text, status="status")
+
+        arg = stripped_prompt[6:].strip()
+        if not arg:
+            status_text = cmd_ctrl.status()
+            if verbose:
+                print(f"\n{status_text}")
+            return _finalize_turn(status_text, status="status")
+        if arg.lower() in CLEAR_ALIASES:
+            cleared_text = cmd_ctrl.clear()
+            if verbose:
+                print(f"\n{cleared_text}")
+            return _finalize_turn(cleared_text, status="cleared")
+
+        state = cmd_ctrl.set_goal(arg)
+        if verbose:
+            print(f"\n🎯 \033[36m[Goal 目标已设定]\033[0m: {state.condition}")
+        prompt = f"请完成以下验收目标，并在完成后明确报告验证命令与执行输出：\n{arg}"
 
     use_default_session = messages is None
     active_messages = messages if messages is not None else session_messages
@@ -718,13 +815,13 @@ def run_agent_turn(
         else:
             local_planning = {"rounds_since_planning": 0}
 
-        # 1. 若非定时或团队后台唤醒，执行 UserPromptSubmit 前置切面并追加本轮消息
+        # 2. 若非定时或团队后台唤醒，执行 UserPromptSubmit 前置切面并追加本轮消息
         if not is_scheduled and not is_team_event:
             active_hooks.trigger(HookEvent.USER_PROMPT_SUBMIT, prompt)
         user_content = f"⏰ [定时调度任务触发] {prompt}" if is_scheduled else prompt
         active_messages.append({"role": "user", "content": user_content})
 
-    # 2. 会话前相关记忆召回并刷新第 0 条 system 提示词（此时消息列表已含最新 user 提问，便于按需检索）
+        # 3. 会话前相关记忆召回并刷新第 0 条 system 提示词（此时消息列表已含最新 user 提问，便于按需检索）
         relevant_memories = active_memory.load_memories(active_messages) if active_memory is not None else ""
         refreshed_system = build_system_prompt(
             workdir=workdir,
@@ -736,6 +833,9 @@ def run_agent_turn(
             active_messages[0]["content"] = refreshed_system
         else:
             active_messages.insert(0, {"role": "system", "content": refreshed_system})
+
+        if active_goal_ctrl is not None and not is_scheduled and not is_team_event:
+            active_goal_ctrl.begin_query()
 
         turns_count = 0
         turn_tool_calls = 0
@@ -749,7 +849,7 @@ def run_agent_turn(
                         print(f"\n{limit_msg}")
                     with turn_tool_summary_scope(turn_tool_calls):
                         active_hooks.trigger(HookEvent.STOP, active_messages)
-                    return limit_msg
+                    return _finalize_turn(limit_msg, status="max_turns", reason=limit_msg)
 
                 # 3. 每次调用大模型前先注入已完成的后台任务通知与未读团队信箱事件，再执行四步上下文压缩管线
                 active_bg_mgr.inject_notifications(active_messages)
@@ -793,24 +893,66 @@ def run_agent_turn(
 
                 tool_calls = assistant_dict.get("tool_calls") or []
 
-                # 6. 退出条件：模型没有发起任何 tool_calls，触发 Stop 切面裁决后结束或续轮
+                # 6. 退出条件：模型没有发起任何 tool_calls，先经 Goal Stop Hook 独立裁决，再过普通 Stop 切面
                 if not tool_calls:
                     final_text = str(assistant_dict.get("content") or "")
                     if verbose and final_text:
                         header = "\n🤖 [Lead 团队事件响应]:" if is_team_event else "\n助手回答:"
                         print(f"{header}\n{final_text}")
 
+                    decision = None
+                    if active_goal_ctrl is not None:
+                        is_bg_running = (
+                            (hasattr(active_bg_mgr, "has_running_tasks") and active_bg_mgr.has_running_tasks())
+                            or (
+                                active_wf_tool is not None
+                                and hasattr(active_wf_tool, "has_running_workflows")
+                                and active_wf_tool.has_running_workflows()
+                            )
+                        )
+                        decision = active_goal_ctrl.evaluate_after_turn(
+                            messages=active_messages,
+                            background_running=is_bg_running,
+                        )
+                        if decision.action == "block":
+                            if verbose:
+                                print(f"\n🛑 \033[33m[Goal 拦截]\033[0m: {decision.reason}")
+                                print("🔄 \033[36m[Goal 自动续轮推进中]\033[0m 正在将评估反馈送回会话，继续自主执行...")
+                            active_cond = active_goal_ctrl.active.condition if active_goal_ctrl.active else ""
+                            nudge_content = (
+                                f"[Goal 目标未达成，自动继续推进]\n"
+                                f"目标验收条件: {active_cond}\n"
+                                f"独立判断器反馈: {decision.reason}\n"
+                                f"请根据上述反馈继续调用工具进行修复或执行验证，并在对话中汇报具体的命令退出码与输出！"
+                            )
+                            active_messages.append({"role": "user", "content": nudge_content})
+                            continue
+
                     with turn_tool_summary_scope(turn_tool_calls):
                         force_continue = active_hooks.trigger(HookEvent.STOP, active_messages)
-                    if force_continue:
-                        # Why: 允许 Stop 切面通过返回非 None 提示文本阻止模型提前结束（为 M9 Goal 闭环预留接口）
+                    if force_continue and (decision is None or decision.action == "allow"):
+                        # Why: 保留既有 HookEvent.STOP 对普通会话强行续轮的兼容性
                         active_messages.append({"role": "user", "content": str(force_continue)})
                         continue
 
-                    if active_memory is not None:
+                    final_status = decision.action if decision is not None else "allow"
+                    final_reason = decision.reason if decision is not None else ""
+                    if verbose and decision is not None:
+                        if decision.action == "achieved":
+                            print(f"\n🎉 \033[32m[Goal 目标已达成]\033[0m: {decision.reason}")
+                        elif decision.action == "failed":
+                            print(f"\n❌ \033[31m[Goal 目标判定不可行/已彻底失败]\033[0m: {decision.reason}")
+                        elif decision.action == "limit":
+                            print(f"\n⚠️ \033[33m[Goal 触发连续拦截熔断上限]\033[0m: {decision.reason}")
+                        elif decision.action == "defer":
+                            print(f"\n⏳ \033[36m[Goal 暂缓评估]\033[0m: {decision.reason}")
+                        elif decision.action == "error":
+                            print(f"\n⚠️ \033[33m[Goal 评估异常]\033[0m: {decision.reason}")
+
+                    if active_memory is not None and final_status in ("allow", "achieved"):
                         if active_memory.extract_memories(active_messages):
                             active_memory.consolidate_memories()
-                    return final_text
+                    return _finalize_turn(final_text, status=final_status, reason=final_reason)
 
                 # 7. 经过 PreToolUse / PostToolUse 切面执行每个工具，并按 tool_call_id 配对回填 role="tool"
                 used_planning_in_this_round = False

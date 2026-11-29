@@ -62,7 +62,7 @@ Copy-Item .env.example .env
   - [x] **M8.2**：工作流注册表、执行器与主循环挂载（`workflow/registry.py`, `workflow/runner.py`, `workflow/tools.py`, `runtime.py`）
 - **M9：目标自驱动闭环 + 主入口收敛 + 清理收尾**
   - [x] **M9.1**：Goal 模型、防注入评估器、控制器与只读工具（`goal/`）
-  - [ ] **M9.2**：Stop Hook 闭环与 CLI 主入口收敛（`runtime.py`, `cli.py`）
+  - [x] **M9.2**：Stop Hook 闭环与 CLI 主入口收敛（`runtime.py`, `cli.py`）
   - [ ] **M9.3**：全量回归验收与清理 `_legacy_ref/`
 
 ### Phase 2：工业级增强优化（P1 ~ P6，M9 完成后启动）
