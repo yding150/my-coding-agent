@@ -58,7 +58,7 @@ Copy-Item .env.example .env
   - [x] **M7.1**：MCP 客户端与内置模拟插件服务（`mcp/client.py`, `mcp/servers.py`）
   - [x] **M7.2**：MCP 动态工具池装配与分级安全审批（`mcp/manager.py`, `mcp/tools.py`, `runtime.py`）
 - **M8：确定性工作流编排运行时**
-  - [ ] **M8.1**：工作流原语、Schema 校验与断点日志（`workflow/primitives.py`）
+  - [x] **M8.1**：工作流原语、Schema 校验与断点日志（`workflow/primitives.py`）
   - [ ] **M8.2**：工作流注册表、执行器与主循环挂载（`workflow/registry.py`, `workflow/runner.py`, `workflow/tools.py`, `runtime.py`）
 - **M9：目标自驱动闭环 + 主入口收敛 + 清理收尾**
   - [ ] **M9.1**：Goal 模型、防注入评估器、控制器与只读工具（`goal/`）
